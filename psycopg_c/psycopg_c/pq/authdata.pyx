@@ -4,6 +4,7 @@ psycopg_c.pq authentication data hooks implementation.
 
 # Copyright (C) 2026 The Psycopg Team
 
+cimport cython
 from cpython.ref cimport Py_DECREF, Py_INCREF
 from libc.stdlib cimport free
 from libc.string cimport strdup
@@ -26,7 +27,10 @@ cdef dict _pgconns = {}
 cdef dict _closing = {}
 
 # The number of requests the libpq holds, with a reference in their `user`.
+# Connections in different threads may change it at the same time: only
+# access it with the lock held.
 cdef Py_ssize_t _live_requests = 0
+cdef cython.pymutex _live_requests_lock
 
 # The hook found installed in the libpq when we installed ours.
 cdef libpq.PQauthDataHook_type _prev_hook = NULL
@@ -50,7 +54,7 @@ cdef void _finish_pgconn(PGconn pgconn, libpq.PGconn *pgconn_ptr, bint dying):
     if _pgconns is not None:
         _pgconns.pop(key, None)
 
-    if dying or not _live_requests or _closing is None:
+    if dying or not _get_live_requests() or _closing is None:
         libpq.PQfinish(pgconn_ptr)
         return
 
@@ -240,7 +244,13 @@ cdef void _keep_until_cleanup(object request, libpq.PGoauthBearerRequest *breq):
     Py_INCREF(request)
     breq.user = <void *>request
     breq.cleanup = _oauth_cleanup
-    _live_requests += 1
+    with _live_requests_lock:
+        _live_requests += 1
+
+
+cdef Py_ssize_t _get_live_requests():
+    with _live_requests_lock:
+        return _live_requests
 
 
 cdef libpq.PostgresPollingStatusType _oauth_async(
@@ -314,7 +324,8 @@ cdef void _oauth_cleanup_gil(
     request = <object>breq.user
     breq.user = NULL
     Py_DECREF(request)  # the reference taken by _keep_until_cleanup()
-    _live_requests -= 1
+    with _live_requests_lock:
+        _live_requests -= 1
 
     free(breq.token)
     breq.token = NULL
@@ -343,4 +354,4 @@ if hasattr(os, "register_at_fork"):
 
 def _live_auth_requests() -> int:
     """Return the number of requests held by the libpq (for testing)."""
-    return _live_requests
+    return _get_live_requests()

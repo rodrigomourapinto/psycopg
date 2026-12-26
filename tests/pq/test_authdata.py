@@ -15,6 +15,7 @@ import psycopg
 import psycopg.generators
 from psycopg import pq
 
+from ..utils import run_threads
 from ..fix_gc import GCFixture
 from ..fix_oauth import FakeOAuthServer, live_auth_requests
 
@@ -666,6 +667,27 @@ def test_async_request_not_kept(oauth_server: FakeOAuthServer, flow: AsyncFlow) 
     flow.cleanups.clear()
     gc_collect()
     assert wr() is None
+
+
+@pytest.mark.free_threading
+def test_concurrent_requests(
+    oauth_server: FakeOAuthServer, auth_data_hook: None
+) -> None:
+    # Connections in different threads may hold requests at the same time.
+    def hook(request: pq.AuthDataRequest, pgconn: pq.abc.PGconn) -> bool:
+        assert isinstance(request, pq.OAuthBearerRequest)
+        request.token = "my-token"
+        return True
+
+    def worker(i: int) -> None:
+        for j in range(20):
+            with psycopg.Connection.connect(oauth_server.conninfo):
+                pass
+
+    pq.set_auth_data_hook(hook)
+    run_threads(worker, nthreads=8)
+    assert len(oauth_server.tokens) == 160
+    assert live_auth_requests() == 0
 
 
 @pytest.mark.libpq("< 18")
